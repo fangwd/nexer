@@ -189,6 +189,7 @@ target_link_libraries(nexer_http
 
 add_library(nexer_runtime STATIC
   runtime/src/admin_server.cc
+  runtime/src/admin_ui.cc
   runtime/src/config.cc
   runtime/src/instance_lock.cc
   runtime/src/nexer.cc

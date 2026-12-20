@@ -286,6 +286,20 @@ components:
         acquired:
           type: boolean
           description: External resource launched by this run and not stopped since.
+        depends_on:
+          type: array
+          nullable: true
+          description: Names of the processes that must be ready first; `null` when there are none.
+          items:
+            type: string
+        conflicts:
+          type: array
+          nullable: true
+          description: >-
+            Names of the processes that cannot run beside this one, whichever of the two names the
+            other in the config; `null` when there are none.
+          items:
+            type: string
         started_at:
           type: string
           format: date-time
@@ -380,7 +394,23 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/ProcessSummary'
-      required: [timestamp, processes]
+        groups:
+          type: array
+          nullable: true
+          description: >-
+            The config's named sets of apps, each listing dependencies first; `null` when the
+            config has none.
+          items:
+            type: object
+            properties:
+              name:
+                type: string
+              apps:
+                type: array
+                items:
+                  type: string
+            required: [name, apps]
+      required: [timestamp, processes, groups]
     LogEntry:
       type: object
       properties:
@@ -415,6 +445,8 @@ components:
     LogEvent:
       type: object
       properties:
+        process:
+          type: string
         ts:
           type: string
           format: date-time
@@ -423,7 +455,7 @@ components:
           enum: [stdout, stderr]
         text:
           type: string
-      required: [ts, pipe, text]
+      required: [process, ts, pipe, text]
     SignalRequest:
       type: object
       properties:
@@ -951,7 +983,7 @@ paths:
 
                     id: 1234
                     event: log
-                    data: {"ts":"2024-05-10T21:15:30.123Z","pipe":"stdout","text":"started"}
+                    data: {"process":"web","ts":"2024-05-10T21:15:30.123Z","pipe":"stdout","text":"started"}
         '400':
           description: Invalid pipe filter.
           content:
@@ -970,6 +1002,60 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+  /admin/logs/stream:
+    get:
+      tags: [Logs]
+      summary: Stream the state and logs of every process via Server-Sent Events (SSE).
+      description: >-
+        Opens with one `event: state` frame per process, whose data is that process's
+        `ProcessSummary`, and sends another whenever a process changes state. Then streams every
+        retained log line of every process in the order they were captured, followed by new ones;
+        each `event: log` frame names its process. With a token or `Last-Event-ID`, only later
+        lines are sent. Requires `admin.logs.follow_enabled` to be `true`, otherwise the server
+        responds with `503`.
+      parameters:
+        - $ref: '#/components/parameters/LogPipeParam'
+        - $ref: '#/components/parameters/StreamTokenParam'
+        - $ref: '#/components/parameters/LastEventIdHeader'
+      responses:
+        '200':
+          description: >-
+            Event stream with `event: state` and `event: log` frames whose data payload is JSON
+            encoded. State frames carry no `id`.
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        '400':
+          description: Invalid pipe filter.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: Log streaming disabled by configuration.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /admin/ui:
+    get:
+      tags: [Logs]
+      summary: Serve the console page.
+      security: []
+      description: >-
+        A self-contained page that follows `/admin/logs/stream` and starts, stops and restarts
+        processes and shuts the instance down through the endpoints above. It holds no data and
+        needs no token; it sends the admin token with its own requests, taken from the `token`
+        parameter of the URL fragment or asked for on the page. A `show` parameter in the fragment
+        names the app or group whose logs to show first.
+      responses:
+        '200':
+          description: The page.
+          content:
+            text/html:
+              schema:
+                type: string
   /admin/shutdown:
     get:
       tags: [Control]

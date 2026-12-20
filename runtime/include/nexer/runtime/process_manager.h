@@ -43,6 +43,8 @@ constexpr int kErrorNotAcquired = UV_EBUSY;
 constexpr int kErrorNoStopCommand = UV_ENOTSUP;
 // Automatic restart budget used up; cleared by an explicit start/restart.
 constexpr int kErrorRetriesExhausted = UV_EAGAIN;
+// A conflicting app is active and this start may not stop it.
+constexpr int kErrorConflict = UV_EEXIST;
 
 // Human readable description of an operation error or exit status.
 std::string error_string(int error);
@@ -84,6 +86,9 @@ class ProcessManager {
         DesiredState desired = DesiredState::Stopped;
         ObservedState observed = ObservedState::Stopped;
         bool stop_requested = false;
+        // Order of the last explicit start, 0 before any: between conflicting
+        // apps the latest one wins.
+        uint64_t claim = 0;
         bool ready = false;
         std::shared_ptr<Process> process;
         std::shared_ptr<Process> checker;
@@ -141,6 +146,7 @@ class ProcessManager {
     bool reap_failed_ = false;
 
     bool shutting_down_ = false;
+    uint64_t claims_ = 0;
     std::vector<std::function<void(bool)>> shutdown_waiters_;
     uint64_t force_after_ms_ = 30000;
     // Covers every owned process group in case this process dies before
@@ -178,11 +184,16 @@ class ProcessManager {
     void ReapGroup(std::shared_ptr<Process>, int signal);
     void Terminate(App &);
     void CheckPreamble(App &, uint64_t generation, std::function<void(int)>);
+    void LaunchAfterConflicts(App &);
+    void StopConflicts(App &, std::function<void(int)>);
+    bool HasActiveConflict(const App &);
     void SetObserved(App &, ObservedState);
     void Emit(const App &);
     void ContinueShutdown();
     bool HasDependantTerminating(const App &) const;
     static bool Terminating(const App &);
+    static bool Idle(const App &);
+    static bool InTheWay(const App &);
     void ResetRetryBudget(App &);
     int PruneRetries(App &);
 
@@ -221,11 +232,13 @@ class ProcessManager {
         return on_state_change_.add(fn);
     }
 
-    // Ensures the app is ready unless it was deliberately stopped. Used by
-    // proxies and dependencies; concurrent calls share one operation.
+    // Ensures the app is ready unless it was deliberately stopped or would
+    // have to start beside an active conflicting app. Used by proxies and
+    // dependencies; concurrent calls share one operation.
     void Require(const config::App &, Callback);
     // Explicit operator intent: clears a deliberate stop, resets the restart
-    // budget and ensures the app is ready.
+    // budget and ensures the app is ready, stopping conflicting apps once its
+    // dependencies are.
     void Start(const config::App &, Callback);
     // Records a deliberate stop, cancels pending work and terminates the
     // owned process. Blocks automatic restarts and requires until Start or

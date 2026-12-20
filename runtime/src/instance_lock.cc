@@ -69,7 +69,14 @@ bool InstanceLock::acquire(const std::string &config_path, std::string &error) {
         error = "cannot open " + path + ": " + strerror(errno);
         return false;
     }
-    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+    // A `running` probe holds its shared lock for an instant only.
+    int status = flock(fd, LOCK_EX | LOCK_NB);
+    for (int retry = 0; status != 0 && errno == EWOULDBLOCK && retry < 3;
+         retry++) {
+        usleep(10 * 1000);
+        status = flock(fd, LOCK_EX | LOCK_NB);
+    }
+    if (status != 0) {
         int saved = errno;
         close(fd);
         if (saved == EWOULDBLOCK) {

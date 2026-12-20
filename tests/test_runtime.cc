@@ -729,6 +729,139 @@ static void should_stop_a_background_launch_on_interrupt() {
     close(probe);
 }
 
+// `start` launches the instance itself, but not for a name the config lacks.
+static void should_start_an_instance_for_the_start_command() {
+    Runtime runtime(TreeApp("web", "", "depends_on: [api]") + ", " +
+                        TreeApp("api", "", "auto_start: false"),
+                    "groups: { site: [web, api] }");
+    auto unknown = RunCli(runtime.config_path, {"start", "nope"});
+    assert(unknown.code == 1);
+    assert(unknown.output.find("unknown app or group nope") !=
+           std::string::npos);
+    assert(RunCli(runtime.config_path, {"running"}).code == 1);
+
+    auto start = RunCli(runtime.config_path, {"start", "site", "--wait"});
+    assert(start.code == 0);
+    assert(start.output.find("background (pid ") != std::string::npos);
+    assert(start.output.find("start web: succeeded") != std::string::npos);
+    assert(start.output.find("start api: succeeded") != std::string::npos);
+
+    // Stopped as a group, `web` starts again only after `api` is allowed to.
+    assert(RunCli(runtime.config_path, {"stop", "site", "--wait"}).code == 0);
+    auto again = RunCli(runtime.config_path, {"start", "site", "--wait"});
+    assert(again.code == 0);
+    assert(again.output.find("start web: succeeded") != std::string::npos);
+
+    assert(RunCli(runtime.config_path, {"shutdown", "--wait"}).code == 0);
+}
+
+// `--web` hands the browser the console's address with the token after the
+// `#`, first running in the background when no instance is.
+static void should_open_the_console() {
+    Runtime runtime(TreeApp("a", "", "depends_on: [b]") + ", " +
+                    TreeApp("b", "", "auto_start: false") + ", " +
+                    TreeApp("c", "", "auto_start: false, conflicts: [a]"));
+    setenv("BROWSER", "echo", 1);
+    auto stopped = RunCli(runtime.config_path, {"logs", "a", "--web"});
+    assert(stopped.code == 1);
+    assert(stopped.output.find("no instance is running") != std::string::npos);
+    assert(RunCli(runtime.config_path, {"--web", "status"}).code == 1);
+    assert(RunCli(runtime.config_path, {"web"}).code == 1);
+
+    auto address = runtime.Url("/admin/ui#token=") + kToken;
+    auto launch = RunCli(runtime.config_path, {"--web"});
+    assert(launch.code == 0);
+    assert(launch.output.find("background (pid ") != std::string::npos);
+    assert(launch.output.find(address + "\n") != std::string::npos);
+
+    // An instance that runs already is only shown.
+    auto again = RunCli(runtime.config_path, {"--web"});
+    auto one = RunCli(runtime.config_path, {"logs", "a", "--web"});
+    unsetenv("BROWSER");
+    assert(again.code == 0);
+    assert(again.output.find("background") == std::string::npos);
+    assert(again.output.find(address + "\n") != std::string::npos);
+    assert(one.code == 0);
+    assert(one.output.find(address + "&show=a\n") != std::string::npos);
+
+    // The console draws its map from what each app needs and conflicts with.
+    auto list = runtime.Request("GET", "/admin/processes");
+    assert(list && list->status() == 200);
+    jsini::Value root(std::string(list->body().data(), list->body().size()));
+    auto &processes = root["processes"];
+    assert(processes.size() == 3);
+    for (size_t i = 0; i < processes.size(); i++) {
+        auto &process = processes[i];
+        if (static_cast<std::string>(process["name"]) != "a") {
+            continue;
+        }
+        assert(process["depends_on"].size() == 1);
+        assert(static_cast<std::string>(process["depends_on"][0]) == "b");
+        assert(process["conflicts"].size() == 1);
+        assert(static_cast<std::string>(process["conflicts"][0]) == "c");
+    }
+
+    runtime.client.clear_headers();
+    auto page = runtime.client.request("GET", runtime.Url("/admin/ui"));
+    assert(page && page->status() == 200);
+    assert(RunCli(runtime.config_path, {"shutdown", "--wait"}).code == 0);
+}
+
+// A start that meets an instance on its way out waits and launches another.
+static void should_replace_an_instance_that_is_shutting_down() {
+    // The SIGTERM-ignoring child holds the shutdown up until the SIGKILL.
+    Runtime runtime(TreeApp("a", "child-ignore-term") + ", " +
+                    TreeApp("idle", "", "auto_start: false"));
+    auto launch = RunCli(runtime.config_path, {"--daemon"});
+    assert(launch.code == 0);
+    int pid = ParsePid(launch.output, "background (pid ");
+    assert(pid > 0);
+
+    assert(RunCli(runtime.config_path, {"shutdown"}).code == 0);
+    auto start = RunCli(runtime.config_path, {"start", "idle", "--wait"});
+    assert(start.code == 0);
+    assert(start.output.find("waiting for the running instance") !=
+           std::string::npos);
+    int replacement = ParsePid(start.output, "background (pid ");
+    assert(replacement > 0 && replacement != pid);
+    assert(ProcessGone(pid));
+    assert(start.output.find("start idle: succeeded") != std::string::npos);
+
+    assert(RunCli(runtime.config_path, {"shutdown", "--wait"}).code == 0);
+}
+
+// Whichever command launches the instance, both get their app started.
+static void should_share_an_instance_between_concurrent_starts() {
+    Runtime runtime(TreeApp("a", "", "auto_start: false") + ", " +
+                    TreeApp("b", "", "auto_start: false"));
+    EventLoop loop;
+    const char *apps[] = {"a", "b"};
+    CliResult results[2];
+    std::vector<std::shared_ptr<Process>> processes;
+    for (int i = 0; i < 2; i++) {
+        auto process = Process::create(loop, "./build/nexer");
+        for (auto *arg : {"--config", runtime.config_path.c_str(), "start",
+                          apps[i], "--wait"}) {
+            process->push_arg(arg);
+        }
+        process->on_data([&results, i](int, const char *s, size_t len) {
+            results[i].output.append(s, len);
+        });
+        process->on_exit(
+            [&results, i](int64_t code, int) { results[i].code = code; });
+        process->set_timeout(10000);
+        assert(process->start());
+        processes.push_back(process);
+    }
+    loop.run();
+    for (int i = 0; i < 2; i++) {
+        assert(results[i].code == 0);
+        assert(results[i].output.find(std::string("start ") + apps[i] +
+                                      ": succeeded") != std::string::npos);
+    }
+    assert(RunCli(runtime.config_path, {"shutdown", "--wait"}).code == 0);
+}
+
 void TestRuntime() {
     // Keep instance lock files out of the user's state directory.
     TempDir locks("nexer-locks");
@@ -757,6 +890,10 @@ void TestRuntime() {
     should_wait_for_a_background_instance_to_exit();
     should_fail_background_startup_in_the_foreground();
     should_stop_a_background_launch_on_interrupt();
+    should_open_the_console();
+    should_start_an_instance_for_the_start_command();
+    should_replace_an_instance_that_is_shutting_down();
+    should_share_an_instance_between_concurrent_starts();
 }
 
 } // namespace test

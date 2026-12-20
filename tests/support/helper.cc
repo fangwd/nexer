@@ -627,6 +627,15 @@ std::map<std::string, std::string> Database::scenarios_ = {
         )sql",
     },
     {
+        "conflicts",
+        R"sql(
+            insert into exec_info(scenario, process, step, message, sleep_time, exit_code)
+            values ("conflicts", "a", 0, "a", 5000, 0),
+                   ("conflicts", "a", 1, "a", 5000, 0),
+                   ("conflicts", "b", 0, "b", 5000, 0)
+        )sql",
+    },
+    {
         "recheck-pass",
         R"sql(
             insert into exec_info(scenario, process, step, message, sleep_time, exit_code)

@@ -1,6 +1,7 @@
 #include "nexer/runtime/config.h"
 #include "jsini.hpp"
 
+#include <algorithm>
 #include <assert.h>
 #include <filesystem>
 #include <fstream>
@@ -26,6 +27,8 @@ class ConfigParser {
   private:
     Config &config_;
     jsini::Value value_;
+    // Apps given a definition, as opposed to only being referred to by name.
+    std::set<const config::App *> defined_;
 
     bool Parse(jsini::Value &value, const char *name,
                std::function<bool(ConfigKey &key, jsini::Value &)> fn) {
@@ -145,6 +148,8 @@ class ConfigParser {
                     ok = Parse(value, config_.proxies_);
                 } else if (key == "apps") {
                     ok = Parse(value, config_.apps_);
+                } else if (key == "groups") {
+                    ok = ParseGroups(value);
                 } else if (key == "dummy") {
                     ok = Parse(value, config_.dummies_);
                 } else if (key == "admin") {
@@ -177,10 +182,17 @@ class ConfigParser {
                 return false;
             }
         }
+        if (!ValidateGroups() || !LinkConflicts()) {
+            return false;
+        }
         if (!config_.config_dir_.empty()) {
             ResolvePaths();
         }
-        return ValidatePreambleGraph();
+        if (!ValidatePreambleGraph() || !ValidateConflicts()) {
+            return false;
+        }
+        OrderGroups();
+        return true;
     }
 
     // Relative paths are rebased onto the config directory. A relative
@@ -416,11 +428,13 @@ class ConfigParser {
                 app->checker = nullptr;
                 app->stop_command = nullptr;
                 *app = std::move(tmp);
+                defined_.insert(app);
                 return app;
             }
             auto app = new config::App();
             *app = std::move(tmp);
             config_.apps_.push_back(app);
+            defined_.insert(app);
             return app;
         }
 
@@ -527,6 +541,8 @@ class ConfigParser {
                     app.preamble.push_back(preamble);
                     return true;
                 });
+            } else if (key == "conflicts") {
+                ok = ParseAppNames(value, "app conflicts", app.conflicts);
             } else if (key == "tags") {
                 ok = Parse(value, "app tags", app.tags);
             } else if (key == "auto_start") {
@@ -857,6 +873,156 @@ class ConfigParser {
                 }
                 return ok;
             });
+    }
+
+    // References by name only; the apps may be defined later in the file.
+    bool ParseAppNames(jsini::Value &value, const char *name,
+                       std::vector<const config::App *> &apps) {
+        return Parse(value, name, [&](jsini::Value &value) {
+            std::string app;
+            if (!Parse(value, app) || app.empty()) {
+                Error(value, name, JSINI_TSTRING);
+                return false;
+            }
+            apps.push_back(config_.app(app));
+            return true;
+        });
+    }
+
+    bool ParseGroups(jsini::Value &value) {
+        return Parse(value, "groups", [&](ConfigKey &key, jsini::Value &value) {
+            std::string name = static_cast<const char *>(key);
+            if (config_.groups_.count(name)) {
+                log_error("Bad group %s: defined twice (line %u)", name.c_str(),
+                          key.lineno());
+                return false;
+            }
+            return ParseAppNames(value, "group", config_.groups_[name]);
+        });
+    }
+
+    bool ValidateGroups() {
+        for (auto &[name, apps] : config_.groups_) {
+            if (config_.app_map_.count(name)) {
+                log_error("Bad group %s: an app has the same name",
+                          name.c_str());
+                return false;
+            }
+            if (apps.empty()) {
+                log_error("Bad group %s: no apps", name.c_str());
+                return false;
+            }
+            for (auto *app : apps) {
+                if (!defined_.count(app)) {
+                    log_error("Bad group %s: unknown app %s", name.c_str(),
+                              app->name.c_str());
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    // A conflict holds both ways, whichever app declares it.
+    bool LinkConflicts() {
+        for (auto *app : config_.apps_) {
+            for (auto *other : app->conflicts) {
+                if (other == app || !defined_.count(other)) {
+                    log_error("Bad app %s: cannot conflict with %s",
+                              app->name.c_str(),
+                              other == app ? "itself" : other->name.c_str());
+                    return false;
+                }
+            }
+        }
+        for (auto *app : config_.apps_) {
+            for (auto *other :
+                 std::vector<const config::App *>(app->conflicts)) {
+                auto &back = config_.app_map_[other->name]->conflicts;
+                if (std::find(back.begin(), back.end(), app) == back.end()) {
+                    back.push_back(app);
+                }
+            }
+        }
+        return true;
+    }
+
+    // Apps that start together, with their dependencies, cannot conflict.
+    bool ValidateConflicts() {
+        std::vector<const config::App *> auto_start;
+        for (auto *app : config_.apps_) {
+            if (app->auto_start) {
+                auto_start.push_back(app);
+            }
+            if (!Compatible({app}, "app " + (app->name.empty() ? "<unnamed>"
+                                                               : app->name))) {
+                return false;
+            }
+        }
+        for (auto &[name, apps] : config_.groups_) {
+            if (!Compatible(apps, "group " + name)) {
+                return false;
+            }
+        }
+        return Compatible(auto_start, "auto_start");
+    }
+
+    bool Compatible(const std::vector<const config::App *> &roots,
+                    const std::string &what) {
+        std::set<const config::App *> needed;
+        for (auto *root : roots) {
+            AddWithDependencies(root, needed);
+        }
+        for (auto *app : config_.apps_) {
+            if (!needed.count(app)) {
+                continue;
+            }
+            for (auto *other : app->conflicts) {
+                if (needed.count(other)) {
+                    log_error("Bad %s: needs both %s and %s, which conflict",
+                              what.c_str(), app->name.c_str(),
+                              other->name.c_str());
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    void AddWithDependencies(const config::App *app,
+                             std::set<const config::App *> &needed) {
+        if (needed.insert(app).second) {
+            for (auto *dependency : app->preamble) {
+                AddWithDependencies(dependency, needed);
+            }
+        }
+    }
+
+    // Dependencies first, so that a group's apps start in an order that
+    // works; a repeated app is kept once.
+    void OrderGroups() {
+        for (auto &entry : config_.groups_) {
+            auto &apps = entry.second;
+            std::set<const config::App *> members(apps.begin(), apps.end());
+            std::set<const config::App *> visited;
+            std::vector<const config::App *> ordered;
+            std::function<void(const config::App *)> visit =
+                [&](const config::App *app) {
+                    if (!visited.insert(app).second) {
+                        return;
+                    }
+                    for (auto *dependency : app->preamble) {
+                        visit(dependency);
+                    }
+                    if (members.count(app)) {
+                        ordered.push_back(app);
+                    }
+                };
+            for (auto *app : apps) {
+                visit(app);
+            }
+            apps = std::move(ordered);
+        }
     }
 
     bool ValidatePreambleGraph() {

@@ -802,6 +802,236 @@ static void should_block_requires_after_deliberate_stop() {
     t.Finish();
 }
 
+static const char *kConflictingApps = R"conf({
+    apps: [
+        { name: a, command: { file: ./build/run_tests, args: [helper, sleep], env: [NAME=a] } },
+        { name: b, command: { file: ./build/run_tests, args: [helper, sleep], env: [NAME=b] },
+          conflicts: [a] }
+    ]
+})conf";
+
+static void should_stop_conflicting_apps_before_starting() {
+    Lifecycle t(kConflictingApps, "conflicts");
+    t.manager->Start(t.app("a"), [](std::shared_ptr<Process>, int error) {
+        assert(error == 0);
+    });
+    int a_pid = t.snapshot("a").pid;
+    assert(a_pid > 0);
+
+    // `b` waits for `a` to be gone before it launches.
+    int b_error = -1;
+    t.manager->Start(t.app("b"),
+                     [&](std::shared_ptr<Process>, int e) { b_error = e; });
+    assert(t.snapshot("a").observed == ObservedState::Stopping);
+    assert(t.launches["b"] == 0);
+    assert(t.RunUntil([&] { return b_error == 0; }));
+    assert(kill(a_pid, 0) != 0);
+    assert(t.snapshot("a").observed == ObservedState::Stopped);
+    assert(t.snapshot("b").observed == ObservedState::Ready);
+
+    // `a` stays stopped for dependants and proxies, as after `nexer stop`.
+    int require_error = 0;
+    t.manager->Require(t.app("a"), [&](std::shared_ptr<Process>, int e) {
+        require_error = e;
+    });
+    assert(require_error == kErrorStopped);
+
+    // The conflict holds both ways: starting `a` again stops `b`.
+    int b_pid = t.snapshot("b").pid;
+    int a_error = -1;
+    t.manager->Start(t.app("a"),
+                     [&](std::shared_ptr<Process>, int e) { a_error = e; });
+    assert(t.RunUntil([&] { return a_error == 0; }));
+    assert(kill(b_pid, 0) != 0);
+    assert(t.snapshot("b").observed == ObservedState::Stopped);
+    assert(t.launches["a"] == 2 && t.launches["b"] == 1);
+    t.Finish();
+}
+
+// Only an explicit start displaces a conflicting app; a proxy or a dependant
+// asking for the other one is turned away.
+static void should_reject_requires_beside_a_conflicting_app() {
+    Lifecycle t(kConflictingApps, "conflicts");
+    t.manager->Start(t.app("b"), [](std::shared_ptr<Process>, int error) {
+        assert(error == 0);
+    });
+    int b_pid = t.snapshot("b").pid;
+
+    int error = 0;
+    t.manager->Require(t.app("a"),
+                       [&](std::shared_ptr<Process>, int e) { error = e; });
+    assert(error == kErrorConflict);
+    assert(t.launches["a"] == 0);
+    assert(t.snapshot("a").desired == DesiredState::Stopped);
+    assert(t.snapshot("a").observed == ObservedState::Stopped);
+    assert(t.snapshot("b").observed == ObservedState::Ready);
+    assert(t.snapshot("b").pid == b_pid);
+
+    // `a` was never stopped, so it is available once `b` is gone.
+    int stopped = -1;
+    t.manager->Stop(t.app("b"),
+                    [&](std::shared_ptr<Process>, int e) { stopped = e; });
+    assert(t.RunUntil([&] { return stopped == 0; }));
+    error = -1;
+    t.manager->Require(t.app("a"),
+                       [&](std::shared_ptr<Process>, int e) { error = e; });
+    assert(t.RunUntil([&] { return error == 0; }));
+    assert(t.launches["a"] == 1);
+    t.Finish();
+}
+
+// Conflicting apps are stopped once the dependencies are ready, and the
+// latest explicit start wins.
+static void should_stop_conflicts_after_dependencies() {
+    TempMarker marker;
+    std::string code =
+        "{ apps: ["
+        "{ name: a, command: { file: ./build/run_tests, args: [helper, sleep], "
+        "env: [NAME=a] } },"
+        "{ name: d, command: { file: sleep, args: [30] }, checker: { file: sh, "
+        "args: [-c, 'test -f " +
+        marker.path +
+        "'] } },"
+        "{ name: p, command: { file: sleep, args: [30] } },"
+        "{ name: c, command: { file: sleep, args: [30] }, conflicts: [a], "
+        "depends_on: [p] },"
+        "{ name: e, command: { file: sleep, args: [30] }, conflicts: [a], "
+        "depends_on: [d] } ] }";
+    Lifecycle t(code.c_str(), "conflicts");
+    t.manager->Start(t.app("a"), [](std::shared_ptr<Process>, int error) {
+        assert(error == 0);
+    });
+    int a_pid = t.snapshot("a").pid;
+
+    // A start that fails on its dependency leaves `a` alone.
+    t.manager->Stop(t.app("p"), [](std::shared_ptr<Process>, int error) {
+        assert(error == 0);
+    });
+    int c_error = 0;
+    t.manager->Start(t.app("c"),
+                     [&](std::shared_ptr<Process>, int e) { c_error = e; });
+    assert(c_error == kErrorStopped);
+    assert(t.launches["c"] == 0);
+    assert(t.snapshot("a").observed == ObservedState::Ready);
+
+    // `e` waits for `d`; `a` keeps running meanwhile.
+    int e_error = -1;
+    t.manager->Start(t.app("e"),
+                     [&](std::shared_ptr<Process>, int e) { e_error = e; });
+    t.RunFor(250);
+    assert(e_error == -1);
+    assert(t.snapshot("a").observed == ObservedState::Ready);
+    assert(t.snapshot("a").pid == a_pid);
+
+    // Started again since, `a` is the one the operator wants.
+    t.manager->Start(t.app("a"), [](std::shared_ptr<Process>, int error) {
+        assert(error == 0);
+    });
+    marker.Create();
+    assert(t.RunUntil([&] { return e_error != -1; }));
+    assert(e_error == kErrorConflict);
+    assert(t.launches["e"] == 0);
+    assert(t.snapshot("a").observed == ObservedState::Ready);
+    assert(t.snapshot("a").pid == a_pid);
+
+    // Without that, `e` takes over once `d` is ready.
+    e_error = -1;
+    t.manager->Start(t.app("e"),
+                     [&](std::shared_ptr<Process>, int e) { e_error = e; });
+    assert(t.RunUntil([&] { return e_error == 0; }));
+    assert(kill(a_pid, 0) != 0);
+    assert(t.snapshot("a").observed == ObservedState::Stopped);
+    assert(t.snapshot("e").observed == ObservedState::Ready);
+    t.Finish();
+}
+
+// What was found already running, an external resource or a service, cannot
+// be stopped, so nothing is launched beside it.
+static void should_not_start_beside_an_unstoppable_conflict() {
+    for (const char *found :
+         {"type: external", "command: { file: sleep, args: [30] }"}) {
+        std::string code =
+            std::string("{ apps: [{ name: e, ") + found +
+            ", checker: { file: sh, args: [-c, 'true'] } },"
+            "{ name: a, command: { file: ./build/run_tests, args: [helper, "
+            "sleep], env: [NAME=a] }, conflicts: [e] } ] }";
+        Lifecycle t(code.c_str(), "conflicts");
+        int e_error = -1;
+        t.manager->Require(
+            t.app("e"), [&](std::shared_ptr<Process>, int e) { e_error = e; });
+        assert(t.RunUntil([&] { return e_error == 0; }));
+        assert(t.launches["e"] == 0 && !t.snapshot("e").acquired);
+
+        int a_error = 0;
+        t.manager->Start(t.app("a"),
+                         [&](std::shared_ptr<Process>, int e) { a_error = e; });
+        assert(a_error == kErrorNotAcquired);
+        assert(t.launches["a"] == 0);
+        assert(t.snapshot("a").observed == ObservedState::Failed);
+        assert(t.snapshot("e").observed == ObservedState::Ready);
+        t.Finish();
+    }
+}
+
+// An external resource whose stop_command failed is still up, however often
+// the conflicting app is started.
+static void should_keep_refusing_after_a_failed_external_stop() {
+    TempMarker marker;
+    std::string code =
+        "{ apps: [{ name: e, type: external, checker: { file: sh, args: [-c, "
+        "'test -f " +
+        marker.path + "'] }, command: { file: sh, args: [-c, 'touch " +
+        marker.path +
+        "'] }, stop_command: { file: sh, args: [-c, 'exit 3'] } },"
+        "{ name: a, command: { file: ./build/run_tests, args: [helper, sleep], "
+        "env: [NAME=a] }, conflicts: [e] } ] }";
+    Lifecycle t(code.c_str(), "conflicts");
+    int e_error = -1;
+    t.manager->Require(t.app("e"),
+                       [&](std::shared_ptr<Process>, int e) { e_error = e; });
+    assert(t.RunUntil([&] { return e_error == 0; }));
+    assert(t.snapshot("e").acquired);
+
+    for (int attempt = 0; attempt < 2; attempt++) {
+        int a_error = -1;
+        t.manager->Start(t.app("a"),
+                         [&](std::shared_ptr<Process>, int e) { a_error = e; });
+        assert(t.RunUntil([&] { return a_error != -1; }));
+        assert(a_error == 3);
+        assert(t.launches["a"] == 0);
+    }
+    int required = 0;
+    t.manager->Require(t.app("a"),
+                       [&](std::shared_ptr<Process>, int e) { required = e; });
+    assert(required == kErrorConflict);
+
+    bool done = false;
+    t.manager->Shutdown([&](bool) { done = true; });
+    assert(t.RunUntil([&] { return done; }));
+}
+
+// Started again while it was being stopped, `a` wins: `b` is not launched
+// only to be stopped at once.
+static void should_fail_a_start_overtaken_while_its_conflict_stops() {
+    Lifecycle t(kConflictingApps, "conflicts");
+    t.manager->Start(t.app("a"), [](std::shared_ptr<Process>, int error) {
+        assert(error == 0);
+    });
+    int b_error = -1;
+    t.manager->Start(t.app("b"),
+                     [&](std::shared_ptr<Process>, int e) { b_error = e; });
+    assert(t.snapshot("a").observed == ObservedState::Stopping);
+    int a_error = -1;
+    t.manager->Start(t.app("a"),
+                     [&](std::shared_ptr<Process>, int e) { a_error = e; });
+    assert(t.RunUntil([&] { return a_error == 0; }));
+    assert(b_error == kErrorConflict);
+    assert(t.launches["a"] == 2 && t.launches["b"] == 0);
+    assert(t.snapshot("a").observed == ObservedState::Ready);
+    assert(t.snapshot("b").observed == ObservedState::Failed);
+    t.Finish();
+}
+
 static void should_fail_require_when_dependency_is_stopped() {
     const char *code = R"conf({
         apps: [
@@ -1692,6 +1922,12 @@ void TestProcessManager() {
     should_shutdown_dependants_before_dependencies();
     should_share_concurrent_requires();
     should_block_requires_after_deliberate_stop();
+    should_stop_conflicting_apps_before_starting();
+    should_reject_requires_beside_a_conflicting_app();
+    should_stop_conflicts_after_dependencies();
+    should_not_start_beside_an_unstoppable_conflict();
+    should_keep_refusing_after_a_failed_external_stop();
+    should_fail_a_start_overtaken_while_its_conflict_stops();
     should_fail_require_when_dependency_is_stopped();
     should_restart_after_exit_and_while_running();
     should_invoke_each_callback_once_across_repeated_operations();

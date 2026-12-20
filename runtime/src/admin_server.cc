@@ -23,6 +23,8 @@
 #include "nexer/runtime/process.h"
 #include "uv.h"
 
+#include "admin_ui.h"
+
 #include "llhttp.h"
 
 namespace nexer {
@@ -447,6 +449,7 @@ class AdminServer::Impl {
     void handle_info(const std::shared_ptr<http::incoming::Request> &request,
                      http::outgoing::Response &response,
                      const std::string &request_id);
+    void handle_ui(http::outgoing::Response &response);
     void handle_list_processes(
         const std::shared_ptr<http::incoming::Request> &request,
         http::outgoing::Response &response, const std::string &request_id);
@@ -523,6 +526,10 @@ class AdminServer::Impl {
 
     void append_log_line(const std::string &process_name, int pipe,
                          const std::string &line);
+    void write_log_event(http::outgoing::Response &response,
+                         const std::string &process_name, const LogEntry &);
+    void write_state_event(http::outgoing::Response &response,
+                           const std::string &process_name);
     void flush_pending_log(const std::string &process_name, int pipe,
                            std::string &buffer);
     void on_process_data(std::shared_ptr<Process> process, int pipe,
@@ -687,6 +694,23 @@ void AdminServer::Impl::register_process_hooks() {
                size_t len) {
             on_process_data(std::move(process), pipe, data, len);
         }));
+
+    // Streams of every app also carry each app's state as it changes.
+    subscriptions_.push_back(
+        process_manager_.OnStateChange([this](const ProcessSnapshot &snapshot) {
+            auto label = app_to_label_.find(snapshot.app);
+            if (label == app_to_label_.end()) {
+                return;
+            }
+            for (auto &stream : streams_) {
+                if (stream && stream->request && stream->request->client() &&
+                    stream->process_name.empty()) {
+                    auto &response = stream->request->response();
+                    response.begin_chunked_encoding();
+                    write_state_event(response, label->second);
+                }
+            }
+        }));
 }
 
 std::string AdminServer::Impl::generate_request_id() {
@@ -773,6 +797,13 @@ void AdminServer::Impl::handle_request(
         }
     }
 
+    // The console page holds no data; it sends the token it is given with
+    // each of its own requests.
+    if (path == "/admin/ui" && method == "GET") {
+        handle_ui(response);
+        return;
+    }
+
     bool requires_auth = true;
     if (path == "/admin/healthz" && !settings_.health_require_auth) {
         requires_auth = false;
@@ -808,6 +839,11 @@ void AdminServer::Impl::handle_request(
     }
     if (path == "/admin/processes" && method == "GET") {
         handle_list_processes(request, response, request_id);
+        append_audit("token", "", method, path, 200, request_id);
+        return;
+    }
+    if (path == "/admin/logs/stream" && method == "GET") {
+        handle_process_logs_stream("", request, response, request_id);
         append_audit("token", "", method, path, 200, request_id);
         return;
     }
@@ -987,6 +1023,14 @@ void AdminServer::Impl::write_process_summary(jsini::Value &node,
     node["desired_state"] = to_string(snapshot.desired);
     node["ready"] = snapshot.ready;
     node["acquired"] = snapshot.acquired;
+    auto &depends_on = node["depends_on"];
+    for (auto *app : info.config->preamble) {
+        depends_on[depends_on.size()] = app->name.c_str();
+    }
+    auto &conflicts = node["conflicts"];
+    for (auto *app : info.config->conflicts) {
+        conflicts[conflicts.size()] = app->name.c_str();
+    }
     bool running = snapshot.pid > 0;
     if (running && snapshot.started_at_ms) {
         node["started_at"] = format_iso8601(snapshot.started_at_ms).c_str();
@@ -1033,7 +1077,37 @@ void AdminServer::Impl::handle_list_processes(
         auto index = processes.size();
         write_process_summary(processes[index], name, info);
     }
+    auto &groups = root["groups"];
+    for (auto &[name, apps] : config_.groups()) {
+        auto &group = groups[groups.size()];
+        group["name"] = name.c_str();
+        auto &members = group["apps"];
+        for (auto *app : apps) {
+            members[members.size()] = app->name.c_str();
+        }
+    }
     write_json(response, root, 200);
+}
+
+void AdminServer::Impl::handle_ui(http::outgoing::Response &response) {
+    static const std::string placeholder = "{{auth_header}}";
+    std::string page = kAdminUi;
+    page.replace(page.find(placeholder), placeholder.size(),
+                 settings_.auth_header);
+    response.set_header("Content-Type", "text/html; charset=utf-8");
+    response.set_header("Cache-Control", "no-store");
+    response.set_header("Referrer-Policy", "no-referrer");
+    response.set_header("X-Content-Type-Options", "nosniff");
+    // Log lines are untrusted and the page holds the admin token: nothing
+    // may load from, or be sent to, anywhere but this listener.
+    response.set_header(
+        "Content-Security-Policy",
+        "default-src 'none'; connect-src 'self'; "
+        "script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+        "base-uri 'none'; form-action 'none'; "
+        "frame-ancestors 'none'");
+    response.body() << page;
+    response.end(200);
 }
 
 void AdminServer::Impl::handle_process_detail(
@@ -1100,7 +1174,8 @@ void AdminServer::Impl::append_log_line(const std::string &process_name,
             it = streams_.erase(it);
             continue;
         }
-        if (stream->process_name != process_name) {
+        if (!stream->process_name.empty() &&
+            stream->process_name != process_name) {
             ++it;
             continue;
         }
@@ -1118,24 +1193,38 @@ void AdminServer::Impl::append_log_line(const std::string &process_name,
         }
         auto &resp = stream->request->response();
         resp.begin_chunked_encoding();
-        const auto &latest = buffer.entries.back();
-        jsini::Value event;
-        event["ts"] = format_iso8601(latest.ts_ms).c_str();
-        event["pipe"] = pipe_name(latest.pipe).c_str();
-        event["text"] = latest.text.c_str();
-        std::ostringstream json_payload;
-        event.dump(json_payload);
-        auto json = json_payload.str();
-
-        std::ostringstream sse;
-        sse << "id: " << latest.seq << "\n";
-        sse << "event: log\n";
-        sse << "data: " << json << "\n\n";
-        auto payload = sse.str();
-        resp.write_chunk(payload.c_str(), payload.size());
-        stream->last_seq = latest.seq;
+        write_log_event(resp, process_name, buffer.entries.back());
+        stream->last_seq = buffer.entries.back().seq;
         ++it;
     }
+}
+
+void AdminServer::Impl::write_state_event(http::outgoing::Response &response,
+                                          const std::string &process_name) {
+    jsini::Value event;
+    write_process_summary(event, process_name, processes_[process_name]);
+    std::ostringstream sse;
+    sse << "event: state\ndata: ";
+    event.dump(sse);
+    sse << "\n\n";
+    auto payload = sse.str();
+    response.write_chunk(payload.c_str(), payload.size());
+}
+
+void AdminServer::Impl::write_log_event(http::outgoing::Response &response,
+                                        const std::string &process_name,
+                                        const LogEntry &entry) {
+    jsini::Value event;
+    event["process"] = process_name.c_str();
+    event["ts"] = format_iso8601(entry.ts_ms).c_str();
+    event["pipe"] = pipe_name(entry.pipe).c_str();
+    event["text"] = entry.text.c_str();
+    std::ostringstream sse;
+    sse << "id: " << entry.seq << "\nevent: log\ndata: ";
+    event.dump(sse);
+    sse << "\n\n";
+    auto payload = sse.str();
+    response.write_chunk(payload.c_str(), payload.size());
 }
 
 void AdminServer::Impl::flush_pending_log(const std::string &process_name,
@@ -1297,8 +1386,6 @@ void AdminServer::Impl::handle_process_logs_stream(
         return;
     }
 
-    auto &log_buffer = logs_[process_name];
-
     int pipe_mask = 0x3;
     uint64_t last_seq = 0;
 
@@ -1376,48 +1463,41 @@ void AdminServer::Impl::handle_process_logs_stream(
         }
     });
 
-    auto send_entry = [&](const LogEntry &entry) {
-        jsini::Value event;
-        event["ts"] = format_iso8601(entry.ts_ms).c_str();
-        event["pipe"] = pipe_name(entry.pipe).c_str();
-        event["text"] = entry.text.c_str();
-        std::ostringstream json_payload;
-        event.dump(json_payload);
-        auto json = json_payload.str();
+    if (process_name.empty()) {
+        for (auto &entry : processes_) {
+            write_state_event(response, entry.first);
+        }
+    }
 
-        std::ostringstream sse;
-        sse << "id: " << entry.seq << "\n";
-        sse << "event: log\n";
-        sse << "data: " << json << "\n\n";
-        auto payload = sse.str();
-        response.write_chunk(payload.c_str(), payload.size());
-        stream->last_seq = entry.seq;
-    };
-
-    auto &buffer = log_buffer.entries;
-
-    if (last_seq) {
-        for (const auto &entry : buffer) {
+    // One app's stream starts from its tail unless a token asks for more;
+    // the stream of every app replays all that is retained, in order.
+    std::vector<std::pair<const std::string *, const LogEntry *>> backlog;
+    for (auto &[name, log] : logs_) {
+        if (!process_name.empty() && name != process_name) {
+            continue;
+        }
+        auto &buffer = log.entries;
+        size_t count = buffer.size();
+        size_t start =
+            last_seq || process_name.empty() || count <= default_tail_lines_
+                ? 0
+                : count - default_tail_lines_;
+        for (size_t i = start; i < count; ++i) {
+            const auto &entry = buffer[i];
             if (entry.seq <= last_seq)
                 continue;
             if (entry.pipe == 1 && !(pipe_mask & 0x1))
                 continue;
             if (entry.pipe == 2 && !(pipe_mask & 0x2))
                 continue;
-            send_entry(entry);
+            backlog.push_back({&name, &entry});
         }
-    } else {
-        size_t count = buffer.size();
-        size_t start =
-            count > default_tail_lines_ ? count - default_tail_lines_ : 0;
-        for (size_t i = start; i < count; ++i) {
-            const auto &entry = buffer[i];
-            if (entry.pipe == 1 && !(pipe_mask & 0x1))
-                continue;
-            if (entry.pipe == 2 && !(pipe_mask & 0x2))
-                continue;
-            send_entry(entry);
-        }
+    }
+    std::sort(backlog.begin(), backlog.end(),
+              [](auto &a, auto &b) { return a.second->seq < b.second->seq; });
+    for (auto &[name, entry] : backlog) {
+        write_log_event(response, *name, *entry);
+        stream->last_seq = entry->seq;
     }
 }
 

@@ -404,7 +404,78 @@ static void TestDependsOnAliasAndLogs() {
     }
 }
 
+static void TestGroupsAndConflicts() {
+    {
+        Config config;
+        const char *code = R"conf({
+            groups: { site: [web, api], data: [db] },
+            apps: [
+                { name: db, command: { file: x } },
+                { name: api, command: { file: x }, conflicts: [api-mock] },
+                { name: api-mock, command: { file: x } },
+                { name: web, command: { file: x } }
+            ]
+        })conf";
+        assert(Config::parse(config, code));
+        auto &site = config.groups().at("site");
+        assert(site.size() == 2);
+        assert(site[0] == config.app("web") && site[1] == config.app("api"));
+        assert(config.groups().at("data")[0] == config.app("db"));
+        // Declared on one app, a conflict binds both.
+        assert(config.app("api")->conflicts.size() == 1);
+        assert(config.app("api")->conflicts[0] == config.app("api-mock"));
+        assert(config.app("api-mock")->conflicts.size() == 1);
+        assert(config.app("api-mock")->conflicts[0] == config.app("api"));
+        assert(config.app("web")->conflicts.empty());
+    }
+    {
+        // A group lists dependencies first, each app once.
+        Config config;
+        const char *code = R"conf({
+            groups: { site: [web, api, web] },
+            apps: [
+                { name: api, command: { file: x } },
+                { name: gateway, command: { file: x }, depends_on: [api] },
+                { name: web, command: { file: x }, depends_on: [gateway] }
+            ]
+        })conf";
+        assert(Config::parse(config, code));
+        auto &site = config.groups().at("site");
+        assert(site.size() == 2);
+        assert(site[0] == config.app("api") && site[1] == config.app("web"));
+    }
+    const char *bad[] = {
+        // A group must name defined apps, and not share an app's name.
+        "{ groups: { g: [missing] }, apps: [{ name: a, command: { file: x } }] "
+        "}",
+        "{ groups: { a: [a] }, apps: [{ name: a, command: { file: x } }] }",
+        "{ groups: { g: [] }, apps: [{ name: a, command: { file: x } }] }",
+        "{ groups: { g: a }, apps: [{ name: a, command: { file: x } }] }",
+        "{ apps: [{ name: a, command: { file: x }, conflicts: [a] }] }",
+        "{ apps: [{ name: a, command: { file: x }, conflicts: [missing] }] }",
+        // Apps that start together cannot conflict: an app and its
+        // dependencies, the auto_start apps, a group.
+        "{ apps: [{ name: a, command: { file: x }, depends_on: [b], "
+        "conflicts: [b] }, { name: b, command: { file: x } }] }",
+        "{ apps: [{ name: a, command: { file: x }, depends_on: [b] }, "
+        "{ name: b, command: { file: x }, depends_on: [c, d] }, "
+        "{ name: c, command: { file: x }, conflicts: [d] }, "
+        "{ name: d, command: { file: x } }] }",
+        "{ apps: [{ name: a, command: { file: x }, auto_start: true, "
+        "conflicts: [b] }, { name: c, command: { file: x }, auto_start: true, "
+        "depends_on: [b] }, { name: b, command: { file: x } }] }",
+        "{ groups: { g: [a, c] }, apps: [{ name: a, command: { file: x }, "
+        "conflicts: [b] }, { name: c, command: { file: x }, depends_on: [b] }, "
+        "{ name: b, command: { file: x } }] }",
+    };
+    for (auto *code : bad) {
+        Config config;
+        assert(!Config::parse(config, code));
+    }
+}
+
 void TestConfig() {
+    TestGroupsAndConflicts();
     TestDependsOnAliasAndLogs();
     TestStartupAndShutdownDurations();
     TestRelativePathsResolveAgainstConfigDir();

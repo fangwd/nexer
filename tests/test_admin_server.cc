@@ -476,6 +476,49 @@ static void should_stream_process_logs() {
     }
 }
 
+// The page carries no data and needs no token; what it then asks for does.
+static void should_serve_the_console() {
+    AdminFixture fixture;
+    fixture.config.groups()["site"] = {fixture.config.apps()[0]};
+    fixture.client.clear_headers();
+    auto page = GetWithRetry(fixture.client, fixture.Url("/admin/ui"));
+    assert(page && page->status() == 200);
+    auto html = BufferToString(page->body());
+    assert(html.find("<title>nexer</title>") != std::string::npos);
+    assert(html.find(std::string("AUTH_HEADER = \"") + kAdminHeader + "\"") !=
+           std::string::npos);
+    auto unsigned_stream =
+        GetWithRetry(fixture.client, fixture.Url("/admin/logs/stream"));
+    assert(unsigned_stream && unsigned_stream->status() == 401);
+
+    auto list = fixture.Request("GET", "/admin/processes");
+    assert(list && list->status() == 200);
+    auto list_json = ParseJsonOrAbort(list, "process list");
+    auto &groups = (*list_json)["groups"];
+    assert(groups.size() == 1);
+    assert(static_cast<std::string>(groups[0]["name"]) == "site");
+    assert(static_cast<std::string>(groups[0]["apps"][0]) == "app-one");
+
+    // One stream carries every app: its state when the stream opens and
+    // whenever it changes, and each line under its app's name.
+    std::string stream;
+    std::thread reader(
+        [&] { stream = ReadSse(fixture, "/admin/logs/stream", 32768); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    fixture.RequireApp("admin-log-burst");
+    reader.join();
+    assert(stream.find("HTTP/1.1 200") != std::string::npos);
+    auto stopped = stream.find("event: state\ndata: {\"name\":\"app-one\"");
+    assert(stopped != std::string::npos);
+    assert(stream.find("\"state\":\"stopped\"", stopped) <
+           stream.find("event: state", stopped + 1));
+    auto ready = stream.find("\"state\":\"ready\"");
+    auto log = stream.find("event: log");
+    assert(ready != std::string::npos && log != std::string::npos);
+    assert(stopped < ready && ready < log);
+    assert(stream.find("\"process\":\"app-one\"", log) != std::string::npos);
+}
+
 static void should_handle_signals_and_deletes() {
     AdminFixture fixture;
 
@@ -798,6 +841,7 @@ void TestAdminServer() {
     should_manage_process_states_and_io();
     should_collect_process_logs();
     should_stream_process_logs();
+    should_serve_the_console();
     should_handle_signals_and_deletes();
     should_restart_processes();
     should_record_audit_log();

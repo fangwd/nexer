@@ -61,6 +61,9 @@ std::string error_string(int error) {
     if (error == kErrorRetriesExhausted) {
         return "restart budget exhausted";
     }
+    if (error == kErrorConflict) {
+        return "a conflicting app is active";
+    }
     if (error < 0) {
         return uv_strerror(error);
     }
@@ -197,12 +200,23 @@ void ProcessManager::Ensure(App &app, Callback then, bool explicit_request) {
         then(nullptr, kErrorShuttingDown);
         return;
     }
+    // A completed task satisfies dependants until explicitly rerun.
+    bool satisfied = app.observed == ObservedState::Completed &&
+                     app.config->type == config::App::Type::Task &&
+                     !explicit_request;
     if (explicit_request) {
         app.stop_requested = false;
+        app.claim = ++claims_;
         ResetRetryBudget(app);
     } else if (app.stop_requested) {
         log_debug("%s: require rejected (stopped by operator)", str(app));
         then(nullptr, kErrorStopped);
+        return;
+    } else if (Idle(app) && !satisfied && HasActiveConflict(app)) {
+        // Only an explicit start may stop a conflicting app.
+        log_debug("%s: require rejected (a conflicting app is active)",
+                  str(app));
+        then(nullptr, kErrorConflict);
         return;
     }
     app.desired = DesiredState::Running;
@@ -252,8 +266,7 @@ void ProcessManager::Ensure(App &app, Callback then, bool explicit_request) {
         app.start_waiters.push_back(std::move(then));
         return;
     case ObservedState::Completed:
-        // A completed task satisfies dependants until explicitly rerun.
-        if (app.config->type == config::App::Type::Task && !explicit_request) {
+        if (satisfied) {
             then(nullptr, 0);
             return;
         }
@@ -442,6 +455,7 @@ void ProcessManager::Restart(const config::App &config, Callback then) {
         return;
     }
     app.stop_requested = false;
+    app.claim = ++claims_;
     app.desired = DesiredState::Running;
     app.pending_failure = 0;
     ResetRetryBudget(app);
@@ -479,6 +493,20 @@ void ProcessManager::Restart(const config::App &config, Callback then) {
 bool ProcessManager::Terminating(const App &app) {
     return app.exit_pending || (app.process && app.process->is_running()) ||
            app.stopper != nullptr;
+}
+
+// Neither up nor on its way up or down.
+bool ProcessManager::Idle(const App &app) {
+    return !Terminating(app) && app.start_waiters.empty() &&
+           (app.observed == ObservedState::Stopped ||
+            app.observed == ObservedState::Completed ||
+            app.observed == ObservedState::Failed);
+}
+
+// Whether the app holds, or is about to hold, what a conflicting app needs.
+// An external resource this run launched is up until its stop_command passes.
+bool ProcessManager::InTheWay(const App &app) {
+    return !Idle(app) || app.acquired;
 }
 
 bool ProcessManager::PendingShutdownWork(const App &app) const {
@@ -700,8 +728,103 @@ void ProcessManager::BeginStart(App &app) {
                           FinishStart(app, error);
                           return;
                       }
-                      Launch(app);
+                      LaunchAfterConflicts(app);
                   });
+}
+
+void ProcessManager::LaunchAfterConflicts(App &app) {
+    auto generation = app.generation;
+    auto *app_ptr = &app;
+    std::weak_ptr<void> alive = callback_owner_;
+    StopConflicts(app, [this, alive, app_ptr, generation](int error) {
+        if (alive.expired()) {
+            return;
+        }
+        auto &app = *app_ptr;
+        if (app.generation != generation) {
+            return;
+        }
+        if (error != 0) {
+            log_error("%s: conflict remains (%s)", str(app),
+                      error_string(error).c_str());
+            FinishStart(app, error);
+            return;
+        }
+        // One of them may have been started again while it was stopping.
+        if (HasActiveConflict(app)) {
+            LaunchAfterConflicts(app);
+            return;
+        }
+        Launch(app);
+    });
+}
+
+bool ProcessManager::HasActiveConflict(const App &app) {
+    for (auto *conflict : app.config->conflicts) {
+        if (InTheWay(GetApp(*conflict))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Clears the way for a launch. Between conflicting apps the latest explicit
+// start wins: the others are stopped as an operator would stop them, and stay
+// stopped until explicitly started again.
+void ProcessManager::StopConflicts(App &app, std::function<void(int)> then) {
+    std::vector<const config::App *> active;
+    for (auto *conflict : app.config->conflicts) {
+        auto &other = GetApp(*conflict);
+        if (!InTheWay(other)) {
+            continue;
+        }
+        if (other.claim >= app.claim) {
+            then(kErrorConflict);
+            return;
+        }
+        // With no process of its own to terminate, what the other app stands
+        // for stays up unless this run launched it and has a stop_command: it
+        // was found already available, or its launcher is gone.
+        if (!Terminating(other)) {
+            bool found = other.ready && conflict->checker;
+            bool launched = conflict->type == config::App::Type::External &&
+                            other.launched_this_attempt;
+            if (!other.acquired && (found || launched)) {
+                then(kErrorNotAcquired);
+                return;
+            }
+            if (other.acquired && !conflict->stop_command) {
+                then(kErrorNoStopCommand);
+                return;
+            }
+        }
+        active.push_back(conflict);
+    }
+    if (active.empty()) {
+        then(0);
+        return;
+    }
+
+    struct Pending {
+        size_t remaining;
+        int error = 0;
+        std::function<void(int)> then;
+    };
+    auto pending = std::make_shared<Pending>();
+    pending->remaining = active.size();
+    pending->then = std::move(then);
+
+    for (auto *conflict : active) {
+        log_info("%s: stopping %s (conflict)", str(app), str(*conflict));
+        Stop(*conflict, [pending](std::shared_ptr<Process>, int error) {
+            if (error != 0 && pending->error == 0) {
+                pending->error = error;
+            }
+            if (--pending->remaining == 0) {
+                pending->then(pending->error);
+            }
+        });
+    }
 }
 
 void ProcessManager::CheckPreamble(App &app, uint64_t generation,

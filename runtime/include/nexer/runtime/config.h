@@ -64,6 +64,8 @@ struct App {
     Command *stop_command = nullptr;
     int max_start_time = 0;
     std::vector<const App *> preamble;
+    // Apps that cannot run beside this one; starting either stops the other.
+    std::vector<const App *> conflicts;
     std::vector<std::string> tags;
     bool auto_start = false;
     bool keep_alive = false;
@@ -157,6 +159,8 @@ class Config {
     std::vector<config::Proxy> proxies_;
     std::vector<config::App *> apps_;
     std::map<std::string, config::App *> app_map_;
+    // Named sets of apps that commands address as one, dependencies first.
+    std::map<std::string, std::vector<const config::App *>> groups_;
 
     std::vector<config::Dummy> dummies_;
     config::Admin admin_;
@@ -177,6 +181,7 @@ class Config {
     static bool parse(Config &, const std::string &code);
 
     inline auto &apps() { return apps_; }
+    inline auto &groups() { return groups_; }
     inline auto &proxies() { return proxies_; }
     inline auto &dummies() { return dummies_; }
     inline auto &logger() { return logger_; }
