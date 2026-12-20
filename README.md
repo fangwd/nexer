@@ -122,10 +122,10 @@ Unix.
   [conflict](#conflicts);
 - start, stop and restart an app or a [group](#groups);
 - shut the instance down (run `nexer --web` to start it again);
-- follow the logs of every app in one view, or side by side with one pane per
-  app;
-- show only the logs of one app or group by clicking it, in the list or the
-  map. Hold Shift, Ctrl or Command to add or remove one instead;
+- follow the logs of every app in one view;
+- show only the logs of one app or group by choosing it in the header, or
+  clicking it in the list or the map. Hold Shift, Ctrl or Command while
+  clicking to add or remove one instead;
 - search the logs by text or regular expression;
 - scroll back with the mouse or Page Up and Page Down. The view keeps to the
   latest line until you scroll up.

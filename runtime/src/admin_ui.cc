@@ -49,7 +49,14 @@ body {
   color: var(--text);
   font: 13px/1.4 var(--sans);
 }
-button, input { font: inherit; color: inherit; }
+button, input, select { font: inherit; color: inherit; }
+select {
+  max-width: 220px;
+  padding: 4px 6px;
+  border: 1px solid var(--rule);
+  border-radius: 4px;
+  background: var(--panel);
+}
 button {
   background: none;
   border: 1px solid transparent;
@@ -194,26 +201,8 @@ main {
 .lit path:not(.hot) { opacity: 0.15; }
 .plot path.hot { stroke: var(--text); }
 .plot path.clash.hot { stroke: var(--err); }
-#stage { flex: 1; min-height: 0; }
-#stage.panes {
-  display: grid;
-  grid-auto-flow: column;
-  grid-auto-columns: minmax(420px, 1fr);
-  grid-template-rows: minmax(0, 1fr);
-  overflow-x: auto;
-}
-.view { display: flex; flex-direction: column; min-width: 0; min-height: 0; height: 100%; }
-.panes .view + .view { border-left: 1px solid var(--rule); }
-.view h3 {
-  margin: 0;
-  padding: 5px 12px;
-  border-bottom: 1px solid var(--rule);
-  border-left: 3px solid hsl(var(--h) var(--lane-s) var(--lane-l));
-  font: 600 12.5px var(--mono);
-  color: hsl(var(--h) var(--lane-s) var(--lane-l));
-}
-.scroller { flex: 1; overflow: auto; padding: 6px 0; }
-.scroller:focus { outline: none; }
+#stage { flex: 1; min-height: 0; overflow: auto; padding: 6px 0; }
+#stage:focus { outline: none; }
 .lines { width: max-content; min-width: 100%; font: 12.5px/1.5 var(--mono); }
 .wrap .lines { width: auto; }
 .line {
@@ -232,8 +221,8 @@ main {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.panes .line { grid-template-columns: auto minmax(0, 1fr); }
-.panes .line .who { display: none; }
+.solo .line { grid-template-columns: auto minmax(0, 1fr); }
+.solo .line .who { display: none; }
 .line .text { white-space: pre; }
 .wrap .line .text { white-space: pre-wrap; overflow-wrap: anywhere; }
 .line.err .text { color: var(--err); }
@@ -297,6 +286,7 @@ dialog button.quiet {
 <body>
 <header>
   <h1>nexer</h1>
+  <select id="focus" aria-label="Logs shown" title="Whose logs to show"></select>
   <div class="search" id="searchbox">
     <input id="search" type="search" placeholder="Search logs" spellcheck="false"
            autocomplete="off" aria-label="Search logs" title="Press / to search">
@@ -305,7 +295,6 @@ dialog button.quiet {
   <span id="count"></span>
   <span class="spacer"></span>
   <button id="wrap" aria-pressed="false">Wrap lines</button>
-  <button id="split" aria-pressed="false">Split by app</button>
   <button id="map" aria-pressed="false">Map</button>
   <button id="shutdown">Shut down</button>
   <span id="status" data-state="connecting" role="status">Connecting</span>
@@ -313,7 +302,10 @@ dialog button.quiet {
 <nav id="rail" aria-label="Apps"></nav>
 <main>
   <section id="deps" aria-label="What each app depends on" hidden></section>
-  <div id="stage"></div>
+  <div id="stage" tabindex="0">
+    <p id="empty" class="empty" hidden></p>
+    <div id="lines" class="lines"></div>
+  </div>
   <button id="jump" hidden>Jump to latest</button>
 </main>
 <dialog id="signin">
@@ -361,10 +353,10 @@ const state = {
   shown: 0,
   regex: flag("regex"),
   wrap: flag("wrap"),
-  split: flag("split"),
+  follow: true,
+  top: 0,
   map: flag("map"),
 };
-const views = new Map();
 let pending = [];
 
 // The opener passes the token after the #, which is never sent to a server.
@@ -391,7 +383,7 @@ function app(name) {
 
 function visible(line) {
   if (!line.app) {
-    return !state.split && !state.matcher;
+    return !state.matcher;
   }
   if (!line.app.visible) {
     return false;
@@ -460,49 +452,21 @@ function element(line) {
   return line.el;
 }
 
-function atBottom(scroller) {
-  return scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 24;
-}
-
-function addView(key, owner) {
-  const view = {follow: true};
-  const box = document.createElement("section");
-  box.className = "view";
-  if (owner) {
-    const title = document.createElement("h3");
-    title.textContent = owner.name;
-    box.style.setProperty("--h", owner.hue);
-    box.append(title);
-  }
-  view.scroller = document.createElement("div");
-  view.scroller.className = "scroller";
-  view.scroller.tabIndex = 0;
-  view.list = document.createElement("div");
-  view.list.className = "lines";
-  view.scroller.append(view.list);
-  view.scroller.addEventListener("scroll", () => {
-    view.follow = atBottom(view.scroller);
-    updateJump();
-  }, {passive: true});
-  box.append(view.scroller);
-  $("stage").append(box);
-  views.set(key, view);
-}
-
-function viewOf(line) {
-  return views.get(state.split ? line.app.name : "*");
-}
-
 function follow() {
-  for (const view of views.values()) {
-    if (view.follow) {
-      view.scroller.scrollTop = view.scroller.scrollHeight;
-    }
+  if (state.follow) {
+    $("stage").scrollTop = $("stage").scrollHeight;
   }
+  state.top = $("stage").scrollTop;
 }
 
 function updateJump() {
-  $("jump").hidden = [...views.values()].every((view) => view.follow);
+  $("jump").hidden = state.follow;
+}
+
+function latest() {
+  state.follow = true;
+  follow();
+  updateJump();
 }
 
 function updateCount() {
@@ -512,92 +476,54 @@ function updateCount() {
   $("count").textContent = filtered
       ? state.shown.toLocaleString() + " of " + total + " lines"
       : total + " lines";
-  let empty = $("stage").querySelector(".empty");
-  if (state.shown === 0 && !state.split) {
-    if (!empty) {
-      empty = document.createElement("p");
-      empty.className = "empty";
-      views.get("*").list.before(empty);
-    }
-    empty.textContent = state.lines.length === 0
-        ? "No log lines yet. Output from your apps appears here as they " +
-          "write it."
-        : "No lines match the search and the apps shown.";
-  } else if (empty) {
-    empty.remove();
-  }
+  $("empty").hidden = state.shown !== 0;
+  $("empty").textContent = state.lines.length === 0
+      ? "No log lines yet. Output from your apps appears here as they " +
+        "write it."
+      : "No lines match the search and the apps shown.";
 }
 
 // Lays the kept lines out again after the search, the apps shown or the
-// layout changed.
+// wrapping changed.
 function rebuild() {
   const stage = $("stage");
   const focused = document.activeElement === $("search");
-  stage.textContent = "";
-  stage.className = (state.split ? "panes" : "merged") +
-                    (state.wrap ? " wrap" : "");
-  let widest = 4;
-  for (const each of state.apps.values()) {
-    widest = Math.max(widest, each.name.length);
-  }
+  const apps = [...state.apps.values()];
+  // One app's logs need no column saying whose they are.
+  stage.className = (state.wrap ? "wrap" : "") +
+                    (apps.filter((each) => each.visible).length === 1 ? " solo" : "");
+  const widest = Math.max(4, ...apps.map((each) => each.name.length));
   stage.style.setProperty("--appw",
                           "calc(" + Math.min(widest, 24) + "ch + 12px)");
-  views.clear();
-  if (state.split) {
-    for (const each of state.apps.values()) {
-      if (each.visible) {
-        addView(each.name, each);
-      }
-    }
-  } else {
-    addView("*");
-  }
-  const batches = new Map();
+  const batch = document.createDocumentFragment();
   state.shown = 0;
   for (const line of state.lines) {
-    if (!visible(line)) {
-      continue;
+    if (visible(line)) {
+      state.shown++;
+      batch.append(element(line));
     }
-    state.shown++;
-    const view = viewOf(line);
-    if (!batches.has(view)) {
-      batches.set(view, document.createDocumentFragment());
-    }
-    batches.get(view).append(element(line));
   }
-  for (const [view, batch] of batches) {
-    view.list.append(batch);
-  }
+  $("lines").replaceChildren(batch);
+  state.follow = true;
   follow();
   updateJump();
   updateCount();
-  if (!focused && views.size) {
-    views.values().next().value.scroller.focus();
+  if (!focused) {
+    stage.focus();
   }
 }
 
 function flush() {
-  const batch = pending;
-  pending = [];
-  const batches = new Map();
-  for (const line of batch) {
+  const batch = document.createDocumentFragment();
+  for (const line of pending) {
     state.lines.push(line);
-    if (!visible(line)) {
-      continue;
+    if (visible(line)) {
+      state.shown++;
+      batch.append(element(line));
     }
-    const view = viewOf(line);
-    if (!view) {
-      continue;
-    }
-    state.shown++;
-    if (!batches.has(view)) {
-      batches.set(view, document.createDocumentFragment());
-    }
-    batches.get(view).append(element(line));
   }
-  for (const [view, fragment] of batches) {
-    view.list.append(fragment);
-  }
+  pending = [];
+  $("lines").append(batch);
   if (state.lines.length > MAX_LINES) {
     for (const old of state.lines.splice(0, state.lines.length - MAX_LINES + 5000)) {
       if (old.el && old.el.isConnected) {
@@ -735,6 +661,42 @@ function choose(names, event) {
   refresh();
 }
 
+// Whether the logs shown are those of exactly these apps.
+function showing(names) {
+  const shown = [...state.apps.values()].filter((each) => each.visible);
+  return names.length === shown.length &&
+         shown.every((each) => names.includes(each.name));
+}
+
+// The header's list of whose logs to show, kept in step with the apps shown.
+function renderFocus() {
+  const select = $("focus");
+  select.textContent = "";
+  const choice = (label, names, parent) => {
+    const option = document.createElement("option");
+    option.textContent = label;
+    option.value = JSON.stringify(names);
+    parent.append(option);
+    return {option, names};
+  };
+  const section = (label) => {
+    const group = document.createElement("optgroup");
+    group.label = label;
+    select.append(group);
+    return group;
+  };
+  const names = [...state.apps.keys()];
+  const everything = choice("All apps", names, select);
+  const groups = state.groups.length ? section("Groups") : null;
+  const sets = state.groups.map((group) => choice(group.name, group.apps, groups));
+  const apps = names.length ? section("Apps") : null;
+  const singles = names.map((name) => choice(name, [name], apps));
+  const current = [everything, ...singles, ...sets].find((one) => showing(one.names)) ||
+      choice(names.filter((name) => app(name).visible).length + " apps",
+             names.filter((name) => app(name).visible), select);
+  current.option.selected = true;
+}
+
 function dot() {
   const el = document.createElement("span");
   el.className = "dot";
@@ -757,12 +719,9 @@ function renderRail() {
     rail.append(h);
   };
   const all = [...state.apps.values()];
-  const shown = all.filter((each) => each.visible).map((each) => each.name);
   const row = (kind, label, names) => {
     const el = document.createElement("div");
-    const same = names.length === shown.length &&
-                 names.every((name) => shown.includes(name));
-    el.className = "row " + kind + (same ? " on" : "");
+    el.className = "row " + kind + (showing(names) ? " on" : "");
     const pick = document.createElement("button");
     pick.className = "pick";
     pick.title = label + PICK_HINT;
@@ -968,6 +927,7 @@ function drawMap() {
 
 function refresh() {
   renderRail();
+  renderFocus();
   drawMap();
   rebuild();
 }
@@ -1160,12 +1120,26 @@ function toggle(key) {
   $(key).setAttribute("aria-pressed", state[key]);
 }
 
-for (const key of ["regex", "wrap", "split", "map"]) {
+for (const key of ["regex", "wrap", "map"]) {
   $(key).setAttribute("aria-pressed", state[key]);
 }
 $("regex").onclick = () => { toggle("regex"); search(); };
 $("wrap").onclick = () => { toggle("wrap"); rebuild(); };
-$("split").onclick = () => { toggle("split"); rebuild(); };
+$("focus").onchange = () => choose(JSON.parse($("focus").value), {});
+// Any move up means the reader is looking back, however small and however
+// fast lines arrive. Moving down to within a few lines of the end resumes
+// following: lines that arrive meanwhile keep the very end out of reach.
+$("stage").addEventListener("scroll", () => {
+  const stage = $("stage");
+  const left = stage.scrollHeight - stage.scrollTop - stage.clientHeight;
+  if (stage.scrollTop < state.top) {
+    state.follow = false;
+  } else if (stage.scrollTop > state.top && left < 80) {
+    state.follow = true;
+  }
+  state.top = stage.scrollTop;
+  updateJump();
+}, {passive: true});
 $("map").onclick = () => { toggle("map"); drawMap(); };
 $("shutdown").onclick = () => {
   // Escape closes the dialog without choosing; an earlier choice must not
@@ -1187,11 +1161,8 @@ $("down").addEventListener("close", async () => {
   }
 });
 $("jump").onclick = () => {
-  for (const view of views.values()) {
-    view.follow = true;
-  }
-  follow();
-  updateJump();
+  latest();
+  $("stage").focus();
 };
 let typing = 0;
 $("search").addEventListener("input", () => {
@@ -1200,7 +1171,6 @@ $("search").addEventListener("input", () => {
 });
 document.addEventListener("keydown", (event) => {
   const field = event.target === $("search");
-  const scroller = views.size ? views.values().next().value.scroller : null;
   if (event.key === "/" && !field && !$("signin").open) {
     event.preventDefault();
     $("search").focus();
@@ -1208,19 +1178,27 @@ document.addEventListener("keydown", (event) => {
   } else if (event.key === "Escape" && field) {
     $("search").value = "";
     search();
-    if (scroller) {
-      scroller.focus();
+    $("stage").focus();
+  } else if (!(event.target instanceof Element && event.target.closest("dialog"))) {
+    // The log pages from anywhere, and in one step: a gliding scroll would
+    // stop short of lines that arrive on the way. Home and End stay with the
+    // search field and the list of logs while one of them has the keyboard.
+    const stage = $("stage");
+    const reach = field || event.target === $("focus") ? 0 : stage.scrollHeight;
+    const move = {PageUp: -0.9 * stage.clientHeight, PageDown: 0.9 * stage.clientHeight,
+                  Home: -reach, End: reach}[event.key];
+    if (move) {
+      event.preventDefault();
+      if (event.key === "End") {
+        latest();
+      } else {
+        stage.scrollBy(0, move);
+      }
     }
-  } else if (scroller && (event.key === "PageUp" || event.key === "PageDown") &&
-             !(event.target instanceof Element &&
-               event.target.closest(".scroller"))) {
-    // The log scrolls from anywhere, the search field included.
-    event.preventDefault();
-    scroller.scrollBy(0, (event.key === "PageUp" ? -0.9 : 0.9) *
-                         scroller.clientHeight);
   }
 });
 
+renderFocus();
 rebuild();
 run();
 </script>
